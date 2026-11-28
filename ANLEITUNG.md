@@ -39,6 +39,7 @@ Die App führt dich auf der Startseite durch die Schritte:
 - **Frost:** sofort, mit den konkret betroffenen Pflanzen. Topfpflanzen werden dabei strenger bewertet, weil die Wurzeln im Topf früher frieren. Ist die Bewässerung noch nicht winterfest, steht sie mit auf der Liste.
 - **Trockenheit:** nur für nicht automatisch bewässerte Pflanzen draußen. Töpfe standardmäßig nach 3 Tagen, Beete nach 7 Tagen ohne nennenswerten Regen, und nur bei Wärme.
 - **Zimmerpflanzen:** nach Gießrhythmus (im Winter länger). Mit „gegossen“ abhaken.
+- **Kübel im Winter:** Beim Abhaken einer Winterschutz-Aufgabe (z. B. „Ins Winterquartier räumen“, „Kübel einpacken“) fragt die App, wo die Pflanze überwintert und ob sie ans Gießen erinnern soll. Die Erinnerung endet mit „Aus dem Winterquartier räumen“ bzw. „Winterschutz entfernen“. Nachträglich: in der Pflanze auf „❄️ Winterschutz“ bzw. „Ins Winterquartier“ tippen.
 - Aufgaben, deren Zeitfenster seit über 45 Tagen vorbei ist, werden als „verpasst“ abgelegt und tauchen im Jahresrückblick auf.
 
 ## Kosten

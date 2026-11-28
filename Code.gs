@@ -4,7 +4,7 @@
  * KI: Claude API (Schlüssel in den Skripteigenschaften).
  * Wetter: Open-Meteo (kostenlos, ohne Schlüssel).
  */
-const VERSION = '1.0.25';
+const VERSION = '1.0.26';
 const TZ = 'Europe/Berlin';
 
 const TABELLEN = {
@@ -425,7 +425,7 @@ function ladeAlles() {
     return a.status === 'offen' || (a.erledigtAm || '') >= grenze;
   });
   let hinweise = [];
-  try { hinweise = berechneHinweise_(fl, pf, wetter_(), einstellungen_(), heute, alleAufgaben, kr.length > 0); } catch (e) {
+  try { hinweise = berechneHinweise_(fl, pf, wetter_(), einstellungen_(), heute, alleAufgaben, kr.length > 0, winterGiessen_()); } catch (e) {
     hinweise = [{ typ: 'info', titel: 'Wetter gerade nicht verfügbar', text: String(e.message || e), pflanzen: [] }];
   }
   return {
@@ -442,6 +442,7 @@ function ladeAlles() {
     einkauf: lesen_('Einkauf').map(sauber_),
     einstellungen: oeffentlich_(einstellungen_()),
     hinweise: hinweise,
+    winterGiessen: winterGiessen_(),
     ausgeblendet: (function (o) { return Object.keys(o).map(function (k) { return Object.assign({ key: k }, o[k]); }); })(ausgeblendet_()),
     links: { tabelle: 'https://docs.google.com/spreadsheets/d/' + prop_('SS_ID') + '/edit', ordner: 'https://drive.google.com/drive/folders/' + prop_('FOLDER_ID') }
   };
@@ -623,7 +624,7 @@ function aufgabeAktion(id, aktion) {
   return mitSperre_(function () {
     const a = finde_('Aufgaben', id);
     const heute = heute_();
-    if (aktion === 'erledigt') return aendern_('Aufgaben', id, { status: 'erledigt', erledigtAm: heute });
+    if (aktion === 'erledigt') { const r = aendern_('Aufgaben', id, { status: 'erledigt', erledigtAm: heute }); winterVorbei_(a); return r; }
     if (aktion === 'offen') return aendern_('Aufgaben', id, { status: 'offen', erledigtAm: '' });
     if (aktion === 'ueberspringen') return aendern_('Aufgaben', id, { status: 'übersprungen', erledigtAm: heute });
     if (aktion === 'verschieben') {
@@ -664,13 +665,16 @@ function aufgabenErledigt(ids) {
     const sh = blatt_('Aufgaben'), heute = heute_();
     const spS = TABELLEN.Aufgaben.indexOf('status') + 1, spE = TABELLEN.Aufgaben.indexOf('erledigtAm') + 1;
     let n = 0;
+    const fertig = [];
     lesen_('Aufgaben').forEach(function (a) {
       if (set[a.id] && a.status === 'offen') {
         sh.getRange(a._row, spS).setValue('erledigt');
         sh.getRange(a._row, spE).setNumberFormat('@').setValue(heute);
+        fertig.push(a);
         n++;
       }
     });
+    fertig.forEach(winterVorbei_);
     return n;
   });
 }
@@ -1004,6 +1008,35 @@ function pflanzeStandort(id, standort) {
   return mitSperre_(function () { return aendern_('Pflanzen', id, { standort: standort === 'Winter' ? 'Winter' : 'Sommer' }); });
 }
 
+/* ---------- Winterschutz und Gießen im Winter ---------- */
+/** Gießerinnerung im Winter je Pflanze: { pflanzeId: { tage, ab } } – tage 0 = keine Erinnerung, ab = Tag des Einwinterns.
+ *  Gilt nur, solange die Pflanze im Winterquartier bzw. Winterschutz steht. Liegt in den Skripteigenschaften statt im Steckbrief,
+ *  damit ein neuer Steckbrief oder das Angleichen gleicher Pflanzen die Einstellung nicht überschreibt. */
+function winterGiessen_() { return parse_(prop_('WINTER_GIESSEN')) || {}; }
+
+/** Pflanze geht in den Winter: Ort (leer = bleibt am Platz) und Gießerinnerung (Tage, 0 = keine). */
+function pflanzeWinter(id, d) {
+  return mitSperre_(function () {
+    const p = finde_('Pflanzen', id);
+    if (p.haltung !== 'Topf') throw new Error('Das geht nur bei Topfpflanzen.');
+    d = d || {};
+    const ort = d.winterFlaecheId && d.winterFlaecheId !== p.flaecheId ? String(d.winterFlaecheId) : '';
+    if (ort && !map_(lesen_('Flaechen'))[ort]) throw new Error('Diese Fläche gibt es nicht mehr.');
+    const tage = Math.max(0, Math.min(90, Math.round(Number(d.giessTage) || 0)));
+    const wg = winterGiessen_();
+    wg[id] = { tage: tage, ab: heute_() };
+    setProp_('WINTER_GIESSEN', JSON.stringify(wg));
+    return aendern_('Pflanzen', id, { standort: 'Winter', winterFlaecheId: ort });
+  });
+}
+
+/** Wurde „Aus dem Winterquartier räumen“ bzw. „Winterschutz entfernen“ abgehakt, ist die Pflanze wieder im Sommer – die Gießerinnerung endet. */
+function winterVorbei_(a) {
+  if (!a || a.kategorie !== 'Winterschutz' || !/aus dem winterquartier|entfernen|ausräum|ausraeum|ins freie|rausstell/i.test(String(a.titel || ''))) return;
+  const p = lesen_('Pflanzen').find(function (x) { return x.id === a.bezugId; });
+  if (p && p.standort === 'Winter') aendern_('Pflanzen', p.id, { standort: 'Sommer' });
+}
+
 /* ============================================================
  * Fotos und KI
  * ============================================================ */
@@ -1204,18 +1237,19 @@ function wetter_() {
 }
 
 function hinweise_(fl, pf) {
-  return berechneHinweise_(fl, pf, wetter_(), einstellungen_(), heute_(), lesen_('Aufgaben'), lesen_('Kreise').length > 0);
+  return berechneHinweise_(fl, pf, wetter_(), einstellungen_(), heute_(), lesen_('Aufgaben'), lesen_('Kreise').length > 0, winterGiessen_());
 }
 
 /** Reine Logik (testbar). */
-function berechneHinweise_(fl, pf, tage, s, heute, aufgaben, hatKreise) {
+function berechneHinweise_(fl, pf, tage, s, heute, aufgaben, hatKreise, wg) {
+  wg = wg || {};
   const out = [];
   const flM = map_(fl);
   const liste = pf.map(function (p) {
     const f = flM[p.standort === 'Winter' && p.winterFlaecheId ? p.winterFlaecheId : p.flaecheId];
     return { p: p, prof: profil_(p.profil), f: f, imWinter: p.standort === 'Winter' };
   });
-  const draussen = liste.filter(function (x) { return x.f && x.f.bereich !== 'Drinnen' && !ganzeFlaeche_(x.f) && !(x.imWinter && !x.p.winterFlaecheId); });
+  const draussen = liste.filter(function (x) { return x.f && x.f.bereich !== 'Drinnen' && !ganzeFlaeche_(x.f); });
 
   if (!tage) {
     out.push({ typ: 'info', titel: 'Ort fehlt', text: 'Trage unter Mehr → Einstellungen deinen Ort ein, dann warnt die App vor Frost und Trockenheit.', pflanzen: [] });
@@ -1228,6 +1262,8 @@ function berechneHinweise_(fl, pf, tage, s, heute, aufgaben, hatKreise) {
       const betr = [];
       draussen.forEach(function (x) {
         if (!x.prof) return;
+        const amPlatz = x.imWinter && !x.p.winterFlaecheId; // steht mit Winterschutz am Platz – nur bei strengem Frost erwähnen
+        if (amPlatz && kalt.min > -10) return;
         const topf = x.p.haltung === 'Topf';
         const eigen = x.prof.frostgrenzeEigen !== undefined && x.prof.frostgrenzeEigen !== null;
         let g = eigen ? x.prof.frostgrenzeEigen : x.prof.frostgrenze;
@@ -1239,7 +1275,8 @@ function berechneHinweise_(fl, pf, tage, s, heute, aufgaben, hatKreise) {
         if (kalt.min > g + 1) return;
         let m;
         const schutz = /kein/i.test(String(x.prof.winterschutz || '')) ? '' : x.prof.winterschutz;
-        if (topf && x.p.winterFlaecheId && !x.imWinter) m = 'Ins Winterquartier (' + ((flM[x.p.winterFlaecheId] || {}).name || '') + ') räumen';
+        if (amPlatz) m = 'Steht im Winterschutz – bei diesem Frost zusätzlich schützen (z. B. weitere Lage Vlies, nah an die Hauswand)';
+        else if (topf && x.p.winterFlaecheId && !x.imWinter) m = 'Ins Winterquartier (' + ((flM[x.p.winterFlaecheId] || {}).name || '') + ') räumen';
         else if (topf) m = schutz || 'Topf einpacken und geschützt stellen';
         else m = schutz || 'Mit Vlies abdecken';
         betr.push({ id: x.p.id, name: x.p.name, flaeche: x.f.name, massnahme: m });
@@ -1282,23 +1319,37 @@ function berechneHinweise_(fl, pf, tage, s, heute, aufgaben, hatKreise) {
     }
   }
 
-  // ---- Gießen drinnen (Zimmerpflanzen und Kübel im Winterquartier)
+  // ---- Gießen: Zimmerpflanzen sowie Kübel im Winterquartier bzw. Winterschutz
   const monat = heute.slice(5, 7);
   const winterzeit = ['11', '12', '01', '02'].indexOf(monat) >= 0;
   const giessen = [];
   liste.forEach(function (x) {
-    if (!x.f || x.f.bereich !== 'Drinnen' || !x.prof || x.p.bewaesserung === 'Automatisch') return;
-    let iv;
-    if (x.imWinter) iv = Number(x.prof.giessIntervallWinterTage || 0);
-    else if (winterzeit) iv = Number(x.prof.giessIntervallWinterTage || 0) || Math.round(Number(x.prof.giessIntervallTage || 0) * 1.5);
-    else iv = Number(x.prof.giessIntervallTage || 0);
+    if (!x.f) return;
+    const drinnen = x.f.bereich === 'Drinnen';
+    const eigen = x.imWinter ? wg[x.p.id] : null; // beim Einwintern festgelegt – gilt auch draußen und trotz sonst automatischer Bewässerung
+    let iv, ab = '';
+    if (eigen) { iv = Number(eigen.tage || 0); ab = String(eigen.ab || ''); }
+    else {
+      if (!drinnen || !x.prof || x.p.bewaesserung === 'Automatisch') return;
+      if (x.imWinter) iv = Number(x.prof.giessIntervallWinterTage || 0);
+      else if (winterzeit) iv = Number(x.prof.giessIntervallWinterTage || 0) || Math.round(Number(x.prof.giessIntervallTage || 0) * 1.5);
+      else iv = Number(x.prof.giessIntervallTage || 0);
+    }
     if (!iv) return;
-    const seit = x.p.zuletztGegossen ? diffTage_(x.p.zuletztGegossen, heute) : null;
+    const zuletzt = x.p.zuletztGegossen ? String(x.p.zuletztGegossen).slice(0, 10) : '';
+    const bezug = ab > zuletzt ? ab : zuletzt; // gezählt ab dem letzten Gießen, frühestens ab dem Einwintern
+    const seit = bezug ? diffTage_(bezug, heute) : null;
     if (seit !== null && seit < iv) return;
-    giessen.push({ id: x.p.id, name: x.p.name, flaeche: x.f.name, giessen: true,
-      massnahme: seit === null ? 'Noch nicht als gegossen markiert (Rhythmus ca. ' + iv + ' Tage)' : 'Zuletzt vor ' + seit + ' Tagen (Rhythmus ca. ' + iv + ' Tage)' });
+    giessen.push({ id: x.p.id, name: x.p.name, flaeche: x.f.name, giessen: true, draussen: !drinnen,
+      massnahme: seit === null ? 'Noch nicht als gegossen markiert (Rhythmus ca. ' + iv + ' Tage)' :
+        (bezug === ab && ab !== zuletzt ? 'Seit ' + seit + ' Tagen im Winter, noch nicht gegossen' : 'Zuletzt vor ' + seit + ' Tagen') + ' (Rhythmus ca. ' + iv + ' Tage)' });
   });
-  if (giessen.length) out.push({ typ: 'giessen', titel: 'Gießen drinnen', text: 'Vorher mit dem Finger prüfen: Ist die Erde oben noch feucht, einige Tage warten.', pflanzen: giessen });
+  if (giessen.length) {
+    const auchDraussen = giessen.some(function (g) { return g.draussen; });
+    out.push({ typ: 'giessen', titel: auchDraussen ? 'Gießen' : 'Gießen drinnen',
+      text: 'Vorher mit dem Finger prüfen: Ist die Erde oben noch feucht, einige Tage warten.' + (auchDraussen ? ' Kübel draußen nur an frostfreien Tagen gießen.' : ''),
+      pflanzen: giessen });
+  }
   return out;
 }
 

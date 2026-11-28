@@ -425,7 +425,7 @@ async function gruppeErledigt(i){
   g.liste.forEach(a=>{ a.status='erledigt'; a.erledigtAm=heute(); });
   if(!$('sheet').classList.contains('zu')) sheetZu();
   render();
-  try { await api('aufgabenErledigt', ids); toast(ids.length+' Aufgaben erledigt ✓'); }
+  try { await api('aufgabenErledigt', ids); toast(ids.length+' Aufgaben erledigt ✓'); nachAbhaken(g.liste); }
   catch(e){ fehler(e); neuLaden(true); }
 }
 function hinweisHtml(h){
@@ -489,15 +489,17 @@ async function aufgabeHaken(id){
   const alt = {...a};
   a.status = neu==='erledigt'?'erledigt':'offen'; a.erledigtAm = neu==='erledigt'?heute():'';
   render(); if(!$('sheet').classList.contains('zu')) sheetZu();
-  try { await api('aufgabeAktion', id, neu); if(neu==='erledigt') toast('Erledigt ✓'); }
+  try { await api('aufgabeAktion', id, neu); if(neu==='erledigt'){ toast('Erledigt ✓'); nachAbhaken([a]); } }
   catch(e){ Object.assign(a, alt); render(); fehler(e); }
 }
 async function alleErledigt(){
   const h = heute();
   const ids = S.d.aufgaben.filter(a=>a.status==='offen' && a.von<=h && katPasst(a) && (!S.flFilter || aufgabeFlaeche(a)===S.flFilter)).map(a=>a.id);
   if(!ids.length || !await frage(ids.length+' Aufgaben als erledigt markieren?')) return;
+  const liste = S.d.aufgaben.filter(a=>ids.indexOf(a.id)>=0);
   await mit('Speichere …', ()=>api('aufgabenErledigt', ids));
-  neuLaden(true);
+  await neuLaden(true);
+  nachAbhaken(liste);
 }
 function aufgabeDetail(id){
   const a = S.d.aufgaben.find(x=>x.id===id); if(!a) return;
@@ -531,6 +533,47 @@ async function aufgabeAktion(id, aktion){
   sheetZu(); toast(aktion==='nichtMehrPlanen' ? (r>1 ? 'Wird nicht mehr geplant (auch bei '+(r-1)+' gleichen Pflanze'+(r>2?'n':'')+')' : 'Wird nicht mehr geplant') :
     ({verschieben:'Verschoben',ueberspringen:'Übersprungen',offen:'Wieder offen',loeschen:'Gelöscht'}[aktion]||'Gespeichert'));
   neuLaden(true);
+}
+/* ---------- Winterschutz: Abfrage beim Abhaken, Gießerinnerung ---------- */
+const WINTER_ENDE = /aus dem winterquartier|entfernen|ausräum|ausraeum|ins freie|rausstell/i;
+/** Nach dem Abhaken: Winterschutz angebracht → Abfrage je Topfpflanze; Winterschutz entfernt → Daten neu laden (die App beendet den Winter). */
+function nachAbhaken(liste){
+  const winter = (liste||[]).filter(a=>a.kategorie==='Winterschutz' && S.pfM[a.bezugId]);
+  if(winter.some(a=>WINTER_ENDE.test(a.titel||'') && S.pfM[a.bezugId].standort==='Winter')) neuLaden(true);
+  const ids = [...new Set(winter.filter(a=>!WINTER_ENDE.test(a.titel||'')).map(a=>a.bezugId))]
+    .filter(id=>S.pfM[id].haltung==='Topf' && S.pfM[id].standort!=='Winter');
+  if(ids.length) winterDialog(ids[0], ids.slice(1), false);
+}
+function winterInfo(id){ return (S.d.winterGiessen||{})[id] || null; }
+function winterGiesst(id){ const p = S.pfM[id], w = winterInfo(id); return !!(p && p.standort==='Winter' && w && Number(w.tage)>0); }
+function winterDialog(id, rest, zurPflanze){
+  const p = S.pfM[id]; if(!p) return;
+  const f = S.flM[p.flaecheId], w = winterInfo(id);
+  const an = w ? Number(w.tage)>0 : true;
+  const tage = w && Number(w.tage)>0 ? Number(w.tage) : (Number((p.prof||{}).giessIntervallWinterTage)||14);
+  S.winter = { rest: rest||[], zurPflanze: !!zurPflanze };
+  sheet('❄️ '+esc(p.name)+' überwintern',
+    '<label class="feld">Wo steht sie im Winter?<select id="wiOrt">'+flOptionen(p.winterFlaecheId||'', x=>x.id!==p.flaecheId, 'Bleibt am Platz'+(f?' ('+f.name+')':''))+'</select></label>'+
+    '<label class="feld">Ans Gießen erinnern?'+seg('wiGiessen',['Ja','Nein'], an?'Ja':'Nein')+'</label>'+
+    '<label class="feld" id="wiRhythmus"'+(an?'':' style="display:none"')+'>Alle … Tage gießen<input type="number" id="wiTage" min="1" max="90" step="1" value="'+tage+'"></label>'+
+    '<p class="klein">Die Erinnerung erscheint auf der Startseite und im Freitags-Ausblick. Sie endet, wenn du „Aus dem Winterquartier räumen“ bzw. „Winterschutz entfernen“ abhakst oder bei der Pflanze „Ins Freie“ tippst.</p>'+
+    '<div class="reihe" style="margin-top:16px"><button class="knopf" onclick="winterSpeichern(\''+id+'\')">Speichern</button><button class="knopf zwei" onclick="winterWeiter(false,\''+id+'\')">Später</button></div>');
+  document.querySelector('[data-seg="wiGiessen"]').addEventListener('segwechsel', ()=>{ $('wiRhythmus').style.display = segWert('wiGiessen')==='Ja' ? '' : 'none'; });
+}
+async function winterSpeichern(id){
+  const ja = segWert('wiGiessen')==='Ja';
+  const t = Math.round(Number(feld('wiTage')));
+  if(ja && !(t>=1 && t<=90)){ toast('Bitte einen Rhythmus zwischen 1 und 90 Tagen eingeben.', true); return; }
+  await mit('Speichere …', ()=>api('pflanzeWinter', id, {winterFlaecheId: feld('wiOrt'), giessTage: ja ? t : 0}));
+  toast('❄️ Im Winter'+(ja ? ' – Gießerinnerung alle '+t+' Tage' : ''));
+  await winterWeiter(true, id);
+}
+async function winterWeiter(geaendert, id){
+  const w = S.winter || {rest:[]}; S.winter = null;
+  sheetZu();
+  if(geaendert) await neuLaden(true);
+  if(w.rest.length) winterDialog(w.rest[0], w.rest.slice(1), false);
+  else if(w.zurPflanze && id && S.pfM[id]) pflanzeDetail(id);
 }
 async function aufEinkauf(aufgabeId){
   const a = S.d.aufgaben.find(x=>x.id===aufgabeId);
@@ -566,7 +609,7 @@ function pflanzeZeile(p){
   const badges = [
     p.haltung==='Topf' ? '<span class="badge">🪴 Topf</span>' : '',
     p.bewaesserung==='Automatisch' ? '<span class="badge blau">💧 '+esc((S.krM[p.kreisId]||{}).name||'automatisch')+'</span>' : '',
-    p.standort==='Winter' ? '<span class="badge blau">❄️ Winterquartier</span>' : ''
+    p.standort==='Winter' ? '<span class="badge blau">❄️ '+(p.winterFlaecheId?'Winterquartier':'Winterschutz')+'</span>' : ''
   ].join('');
   return '<div class="zeile" onclick="pflanzeDetail(\''+p.id+'\')">'+
     (p.thumb ? '<img class="thumb" src="'+esc(p.thumb)+'">' : '<div class="thumb">🌱</div>')+
@@ -706,13 +749,13 @@ function pflanzeDetail(id){
     '<div class="sub" style="margin-top:8px"><i>'+esc(p.botanisch||prof.botanisch||'')+'</i>'+(p.sorte?' · Sorte '+esc(p.sorte):'')+'</div>'+
     '<div style="margin-top:6px"><span class="badge">'+esc(f?f.name:'ohne Fläche')+'</span><span class="badge">'+esc(p.haltung)+'</span>'+
     '<span class="badge blau">💧 '+(p.bewaesserung==='Automatisch'?esc((S.krM[p.kreisId]||{}).name||'automatisch'):'von Hand')+'</span>'+
-    (p.standort==='Winter'?'<span class="badge blau">❄️ im Winterquartier'+(wf?': '+esc(wf.name):'')+'</span>':'')+
+    (p.standort==='Winter'?'<span class="badge blau" style="cursor:pointer" onclick="winterDialog(\''+id+'\',[],true)">❄️ '+(wf?'im Winterquartier: '+esc(wf.name):'im Winterschutz')+(winterGiesst(id)?' · 💧 alle '+winterInfo(id).tage+' Tage':'')+' ✏️</span>':'')+
     (p.pflanzdatum?'<span class="badge gelb">gepflanzt '+fd(p.pflanzdatum)+'</span>':'')+'</div>'+
     '<div class="aktionen">'+
       '<button onclick="zustandPruefen(\''+id+'\')"><span>🔍</span>Zustand prüfen</button>'+
       '<button onclick="tagebuchFoto(\''+id+'\')"><span>📷</span>Foto ins Tagebuch</button>'+
-      (drinnen && p.bewaesserung!=='Automatisch' ? '<button onclick="gegossen(\''+id+'\')"><span>💧</span>Gegossen'+(p.zuletztGegossen?'<br><small class="sub">zuletzt '+fd(p.zuletztGegossen)+'</small>':'')+'</button>' : '')+
-      (p.haltung==='Topf' && p.winterFlaecheId ? '<button onclick="standortWechsel(\''+id+'\')"><span>'+(p.standort==='Winter'?'☀️':'❄️')+'</span>'+(p.standort==='Winter'?'Ins Freie':'Ins Winterquartier')+'</button>' : '')+
+      ((drinnen && p.bewaesserung!=='Automatisch') || winterGiesst(id) ? '<button onclick="gegossen(\''+id+'\')"><span>💧</span>Gegossen'+(p.zuletztGegossen?'<br><small class="sub">zuletzt '+fd(p.zuletztGegossen)+'</small>':'')+'</button>' : '')+
+      (p.haltung==='Topf' ? '<button onclick="standortWechsel(\''+id+'\')"><span>'+(p.standort==='Winter'?'☀️':'❄️')+'</span>'+(p.standort==='Winter'?'Ins Freie':(p.winterFlaecheId?'Ins Winterquartier':'Winterschutz'))+'</button>' : '')+
       '<button onclick="aufgabeForm({bezugId:\''+id+'\'})"><span>➕</span>Aufgabe</button>'+
       '<button onclick="pflanzeBearbeiten(\''+id+'\')"><span>✏️</span>Bearbeiten</button>'+
     '</div>';
@@ -841,6 +884,7 @@ async function gegossen(id){
 }
 async function standortWechsel(id){
   const p = S.pfM[id]; const neu = p.standort==='Winter' ? 'Sommer' : 'Winter';
+  if(neu==='Winter'){ winterDialog(id, [], true); return; }
   await mit('Speichere …', ()=>api('pflanzeStandort', id, neu));
   await neuLaden(true); pflanzeDetail(id); toast(neu==='Winter'?'Im Winterquartier ❄️':'Wieder draußen ☀️');
 }
