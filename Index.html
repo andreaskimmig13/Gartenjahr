@@ -256,6 +256,34 @@ async function neuLaden(still){
     }
   } catch(e){ fehler(e); if(!S.d) $('inhalt').innerHTML = '<div class="leer">'+esc(e.message||e)+'</div>'; }
 }
+/* Speichern im Hintergrund: Die Anzeige ist schon geändert, Google speichert danach.
+ * Anschließend werden still frische Daten geholt (Hinweise, Aufgaben) – ohne Ladeanzeige und ohne den Steckbrief zu schließen.
+ * Schlägt das Speichern fehl, setzt „zurueck“ die Anzeige wieder auf den alten Stand. Liefert true/false. */
+let offeneSpeicher = 0, nachladenNoetig = false, nachladenLaeuft = false;
+function imHintergrund(aufruf, zurueck){
+  offeneSpeicher++;
+  return aufruf().then(() => { offeneSpeicher--; nachladen(); return true; },
+    e => { offeneSpeicher--; if(zurueck) zurueck(); fehler(e); nachladen(); return false; });
+}
+async function nachladen(){
+  nachladenNoetig = true;
+  if(nachladenLaeuft) return;
+  nachladenLaeuft = true;
+  try {
+    while(nachladenNoetig && !offeneSpeicher){ // erst laden, wenn nichts mehr gespeichert wird
+      nachladenNoetig = false;
+      let d; try { d = await api('ladeAlles'); } catch(e){ break; }
+      if(offeneSpeicher || nachladenNoetig) continue; // inzwischen neue Änderung: Ergebnis wäre veraltet
+      S.d = d; index(); render(); cacheSchreiben(datenOhneAbgeleitetes(d));
+      steckbriefAuffrischen();
+    }
+  } finally { nachladenLaeuft = false; }
+}
+/** Ist gerade ein Steckbrief offen, zeigt ihn mit den aktuellen Daten neu an (Scrollposition und Fotos bleiben). */
+function steckbriefAuffrischen(){
+  const id = S.offenPflanze;
+  if(id && !$('sheet').classList.contains('zu') && S.pfM[id]) pflanzeDetail(id, true);
+}
 
 /* ================= Navigation ================= */
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; S.mehr=''; window.scrollTo(0,0); render(); });
@@ -272,11 +300,12 @@ function render(){
 
 /* ================= Sheet ================= */
 function sheet(titel, html){
+  S.offenPflanze = null; // pflanzeDetail setzt es danach wieder
   $('sheetInhalt').innerHTML = '<div class="sheet-kopf"><h3>'+titel+'</h3><button class="x" onclick="sheetZu()">✕</button></div>'+html;
   $('sheet').classList.remove('zu');
   $('sheet').querySelector('.sheet-box').scrollTop = 0;
 }
-function sheetZu(){ $('sheet').classList.add('zu'); }
+function sheetZu(){ $('sheet').classList.add('zu'); S.offenPflanze = null; }
 
 /* ================= Bilder ================= */
 /** Fragt Kamera oder Galerie ab. Liefert 'kamera', 'galerie' oder null. */
@@ -497,9 +526,13 @@ async function alleErledigt(){
   const ids = S.d.aufgaben.filter(a=>a.status==='offen' && a.von<=h && katPasst(a) && (!S.flFilter || aufgabeFlaeche(a)===S.flFilter)).map(a=>a.id);
   if(!ids.length || !await frage(ids.length+' Aufgaben als erledigt markieren?')) return;
   const liste = S.d.aufgaben.filter(a=>ids.indexOf(a.id)>=0);
-  await mit('Speichere …', ()=>api('aufgabenErledigt', ids));
-  await neuLaden(true);
-  nachAbhaken(liste);
+  const alt = liste.map(a=>({ a, status: a.status, erledigtAm: a.erledigtAm }));
+  liste.forEach(a=>{ a.status = 'erledigt'; a.erledigtAm = h; });
+  render(); toast(ids.length+' Aufgaben erledigt ✓');
+  const ok = await imHintergrund(()=>api('aufgabenErledigt', ids), ()=>{
+    alt.forEach(x=>{ x.a.status = x.status; x.a.erledigtAm = x.erledigtAm; }); render();
+  });
+  if(ok) nachAbhaken(liste);
 }
 function aufgabeDetail(id){
   const a = S.d.aufgaben.find(x=>x.id===id); if(!a) return;
@@ -539,7 +572,7 @@ const WINTER_ENDE = /aus dem winterquartier|entfernen|ausräum|ausraeum|ins frei
 /** Nach dem Abhaken: Winterschutz angebracht → Abfrage je Topfpflanze; Winterschutz entfernt → Daten neu laden (die App beendet den Winter). */
 function nachAbhaken(liste){
   const winter = (liste||[]).filter(a=>a.kategorie==='Winterschutz' && S.pfM[a.bezugId]);
-  if(winter.some(a=>WINTER_ENDE.test(a.titel||'') && S.pfM[a.bezugId].standort==='Winter')) neuLaden(true);
+  if(winter.some(a=>WINTER_ENDE.test(a.titel||'') && S.pfM[a.bezugId].standort==='Winter')) nachladen();
   const ids = [...new Set(winter.filter(a=>!WINTER_ENDE.test(a.titel||'')).map(a=>a.bezugId))]
     .filter(id=>S.pfM[id].haltung==='Topf' && S.pfM[id].standort!=='Winter');
   if(ids.length) winterDialog(ids[0], ids.slice(1), false);
@@ -564,16 +597,29 @@ async function winterSpeichern(id){
   const ja = segWert('wiGiessen')==='Ja';
   const t = Math.round(Number(feld('wiTage')));
   if(ja && !(t>=1 && t<=90)){ toast('Bitte einen Rhythmus zwischen 1 und 90 Tagen eingeben.', true); return; }
-  await mit('Speichere …', ()=>api('pflanzeWinter', id, {winterFlaecheId: feld('wiOrt'), giessTage: ja ? t : 0}));
+  const p = S.pfM[id]; if(!p) return;
+  const ort = feld('wiOrt');
+  // Anzeige sofort umstellen (wie es Google gleich speichert), danach im Hintergrund speichern
+  const altP = { standort: p.standort, winterFlaecheId: p.winterFlaecheId };
+  const wg = S.d.winterGiessen = S.d.winterGiessen || {};
+  const altW = wg[id];
+  Object.assign(p, { standort: 'Winter', winterFlaecheId: ort && ort !== p.flaecheId ? ort : '' });
+  wg[id] = { tage: ja ? t : 0, ab: heute() };
   toast('❄️ Im Winter'+(ja ? ' – Gießerinnerung alle '+t+' Tage' : ''));
-  await winterWeiter(true, id);
+  imHintergrund(()=>api('pflanzeWinter', id, {winterFlaecheId: ort, giessTage: ja ? t : 0}), ()=>{
+    Object.assign(p, altP);
+    if(altW) wg[id] = altW; else delete wg[id];
+    render(); steckbriefAuffrischen();
+  });
+  winterWeiter(true, id);
 }
-async function winterWeiter(geaendert, id){
+function winterWeiter(geaendert, id){
   const w = S.winter || {rest:[]}; S.winter = null;
-  sheetZu();
-  if(geaendert) await neuLaden(true);
+  if(geaendert) render();
+  // Fenster bleibt offen und zeigt direkt die nächste Pflanze bzw. den Steckbrief – kein Zwischenschritt über die Liste
   if(w.rest.length) winterDialog(w.rest[0], w.rest.slice(1), false);
   else if(w.zurPflanze && id && S.pfM[id]) pflanzeDetail(id);
+  else sheetZu();
 }
 async function aufEinkauf(aufgabeId){
   const a = S.d.aufgaben.find(x=>x.id===aufgabeId);
@@ -738,8 +784,10 @@ function standortAmpel(p, prof){
              : '<span class="ampel" style="background:var(--rot-hell);color:var(--rot)">● Standort ungeeignet</span>';
 }
 function abschnitt(icon, titel, text){ return text ? '<div class="abschnitt"><h4>'+icon+' '+titel+'</h4><p>'+esc(text)+'</p></div>' : ''; }
-function pflanzeDetail(id){
+function pflanzeDetail(id, auffrischen){
   const p = S.pfM[id]; if(!p) return;
+  const box = $('sheet').querySelector('.sheet-box');
+  const alt = auffrischen ? { scroll: box.scrollTop, tb: $('tagebuch') ? $('tagebuch').innerHTML : null, hero: $('pfHero') ? $('pfHero').src : '' } : null;
   const prof = p.prof || {};
   const f = S.flM[p.flaecheId], wf = S.flM[p.winterFlaecheId], cf = aktuelleFlaeche(p);
   const drinnen = cf && cf.bereich==='Drinnen';
@@ -780,7 +828,12 @@ function pflanzeDetail(id){
   html += '<div class="abschnitt"><h4>📸 Wachstumstagebuch</h4><div id="tagebuch" class="sub">Lade Fotos …</div></div>';
   html += '<div class="reihe" style="margin-top:20px"><button class="knopf zwei" onclick="steckbriefNeu(\''+id+'\')">Steckbrief neu erstellen</button><button class="knopf rot" onclick="pflanzeLoeschen(\''+id+'\')">Löschen</button></div>';
   sheet('🌿 '+esc(p.name), html);
-  ladeTagebuch(id);
+  S.offenPflanze = id;
+  if(alt){ // nur Daten aufgefrischt: Fotos nicht neu laden, an derselben Stelle bleiben
+    if(alt.tb !== null && $('tagebuch')) $('tagebuch').innerHTML = alt.tb;
+    if(alt.hero && $('pfHero')) $('pfHero').src = alt.hero;
+    box.scrollTop = alt.scroll;
+  } else ladeTagebuch(id);
 }
 // Zwischenspeicher für große Fotos (bleibt, solange die App offen ist)
 const BILDER = {};
@@ -877,16 +930,25 @@ async function tagebuchSpeichern(id){
   await neuLaden(true); pflanzeDetail(id); toast('Foto gespeichert');
 }
 async function gegossen(id){
-  await mit('Speichere …', ()=>api('pflanzeGegossen', id));
-  const offen = !$('sheet').classList.contains('zu');
-  await neuLaden(true); toast('💧 Gegossen');
-  if(offen && S.pfM[id] && $('tagebuch')) pflanzeDetail(id);
+  const p = S.pfM[id]; if(!p) return;
+  const alt = p.zuletztGegossen, altH = S.d.hinweise;
+  p.zuletztGegossen = heute();
+  // Gieß-Hinweis für diese Pflanze sofort ausblenden (die frischen Hinweise kommen gleich im Hintergrund)
+  S.d.hinweise = (altH||[]).map(h => {
+    if(!(h.pflanzen && h.pflanzen.some(x=>x.id===id && x.giessen))) return h;
+    const rest = h.pflanzen.filter(x=>!(x.id===id && x.giessen));
+    return rest.length || h.typ!=='giessen' ? Object.assign({}, h, { pflanzen: rest }) : null;
+  }).filter(Boolean);
+  render(); steckbriefAuffrischen(); toast('💧 Gegossen');
+  imHintergrund(()=>api('pflanzeGegossen', id), ()=>{ p.zuletztGegossen = alt; S.d.hinweise = altH; render(); steckbriefAuffrischen(); });
 }
 async function standortWechsel(id){
   const p = S.pfM[id]; const neu = p.standort==='Winter' ? 'Sommer' : 'Winter';
   if(neu==='Winter'){ winterDialog(id, [], true); return; }
-  await mit('Speichere …', ()=>api('pflanzeStandort', id, neu));
-  await neuLaden(true); pflanzeDetail(id); toast(neu==='Winter'?'Im Winterquartier ❄️':'Wieder draußen ☀️');
+  const alt = p.standort;
+  p.standort = neu;
+  render(); steckbriefAuffrischen(); toast('Wieder draußen ☀️');
+  imHintergrund(()=>api('pflanzeStandort', id, neu), ()=>{ p.standort = alt; render(); steckbriefAuffrischen(); });
 }
 function art(p){
   const b = String(p.botanisch || (p.prof && p.prof.botanisch) || '').toLowerCase()
