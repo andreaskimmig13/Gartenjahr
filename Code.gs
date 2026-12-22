@@ -4,7 +4,7 @@
  * KI: Claude API (Schlüssel in den Skripteigenschaften).
  * Wetter: Open-Meteo (kostenlos, ohne Schlüssel).
  */
-const VERSION = '1.0.26';
+const VERSION = '1.0.27';
 const TZ = 'Europe/Berlin';
 
 const TABELLEN = {
@@ -1236,8 +1236,20 @@ function wetter_() {
   return tage;
 }
 
-function hinweise_(fl, pf) {
-  return berechneHinweise_(fl, pf, wetter_(), einstellungen_(), heute_(), lesen_('Aufgaben'), lesen_('Kreise').length > 0, winterGiessen_());
+/** Wetter für die tägliche Prüfung: bei einem Fehler bis zu zweimal wiederholen (nach 10 und 30 Sekunden). */
+function wetterMitWiederholung_() {
+  const pausen = [10, 30];
+  for (let i = 0; ; i++) {
+    try { return wetter_(); } catch (e) {
+      if (i >= pausen.length) throw e;
+      Utilities.sleep(pausen[i] * 1000);
+    }
+  }
+}
+
+/** tage = Wetterdaten; ohne Wetterdaten (null) bleiben die Gießhinweise nach Rhythmus erhalten. */
+function hinweise_(fl, pf, tage) {
+  return berechneHinweise_(fl, pf, tage, einstellungen_(), heute_(), lesen_('Aufgaben'), lesen_('Kreise').length > 0, winterGiessen_());
 }
 
 /** Reine Logik (testbar). */
@@ -1453,8 +1465,12 @@ function taeglich() {
   const props = PropertiesService.getScriptProperties();
   const heute = heute_();
   const fl = lesen_('Flaechen'), pf = lesen_('Pflanzen');
-  let h = [];
-  try { h = hinweise_(fl, pf); } catch (e) { h = []; }
+  let tage = null, wetterFehler = '';
+  try { tage = wetterMitWiederholung_(); } catch (e) {
+    wetterFehler = String(e.message || e);
+    console.error('Wetter nicht abrufbar: ' + wetterFehler);
+  }
+  const h = hinweise_(fl, pf, tage);
   const teile = [];
   let betreff = '';
 
@@ -1487,6 +1503,8 @@ function taeglich() {
     if (jetzt.length) html += aufgabenListeHtml_(jetzt, pfM, flM);
     const g = h.find(function (x) { return x.typ === 'giessen'; });
     if (g) html += hinweisHtml_(g);
+    if (wetterFehler) html += '<p style="color:#b3261e;margin:12px 0"><b>Wetter nicht abrufbar, Frost bitte selbst prüfen.</b><br><span style="color:#777;font-size:12px">' +
+      esc_(wetterFehler) + '</span></p>';
     html += '<h3 style="margin:18px 0 6px">Rückblick: diese Woche erledigt</h3>' +
       (erledigt.length ? aufgabenListeHtml_(erledigt, pfM, flM, true) : '<p style="color:#777">Nichts abgehakt.</p>');
     teile.push(html);
